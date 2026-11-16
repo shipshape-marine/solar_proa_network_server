@@ -218,7 +218,16 @@ static char commandBuffer[32];
 static size_t commandLength = 0;
 
 void onESPNowRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+  // Only accept commands from the master node.
+  if (info == nullptr || memcmp(info->src_addr, receiverAddr, 6) != 0) return;
   if (len <= 0 || len > 30) return;
+
+  // Strip trailing NUL / CR / LF / spaces so the base sees exactly "START" etc.
+  while (len > 0 && (incomingData[len - 1] <= ' ')) len--;
+  if (len == 0) return;
+  for (int i = 0; i < len; i++) {
+    if (incomingData[i] < ' ' || incomingData[i] > '~') return;  // not an ASCII command
+  }
 
   memcpy(commandBuffer, incomingData, len);
   commandBuffer[len] = '\0';
@@ -279,8 +288,17 @@ static BLERemoteCharacteristic *telemetryRemoteChar = nullptr;
 static BLERemoteCharacteristic *statusRemoteChar = nullptr;
 static BLERemoteCharacteristic *commandRemoteChar = nullptr;
 
-static const uint32_t BLE_RECONNECT_MS = 5000;
+static const uint32_t BLE_SCAN_SECONDS = 4;
+static const uint32_t BLE_RECONNECT_MS = 5000;   // must be > BLE_SCAN_SECONDS
 static uint32_t lastScanAttempt = 0;
+
+// Link health. The base sends status at 2 Hz and telemetry at 20 Hz, so silence
+// means the subscription was lost or the link died without a disconnect event.
+static const uint32_t TELEMETRY_STALE_MS = 3000;  // re-enable notifications
+static const uint32_t LINK_DEAD_MS = 8000;        // drop link and rescan
+static volatile uint32_t lastTelemetryMs = 0;
+static volatile uint32_t lastStatusMs = 0;
+static uint32_t lastResubscribeMs = 0;
 
 // BLE telemetry callback: wraps in ESP-NOW packet and sends immediately
 static void telemetryNotifyCallback(
@@ -295,6 +313,8 @@ static void telemetryNotifyCallback(
 #endif
     return;
   }
+
+  lastTelemetryMs = millis();
 
   MastPacket pkt;
   clearPacket(pkt);
@@ -316,6 +336,7 @@ static void statusNotifyCallback(
   uint8_t *pData,
   size_t length,
   bool isNotify) {
+  lastStatusMs = millis();
 #if LOGGING
   char buf[164];
   size_t copyLen = (length < 163) ? length : 163;
@@ -327,7 +348,7 @@ static void statusNotifyCallback(
 
 class ClientCallbacks : public BLEClientCallbacks {
   void onConnect(BLEClient *pclient) override {
-    bleConnected = true;
+    // bleConnected is set by connectToBridge() once subscriptions are in place.
 #if LOGGING
     Serial.println("BLE: Connected to base bridge");
 #endif
@@ -352,6 +373,7 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       Serial.printf("BLE: Found %s\n", advertisedDevice.toString().c_str());
 #endif
       BLEDevice::getScan()->stop();
+      delete targetDevice;
       targetDevice = new BLEAdvertisedDevice(advertisedDevice);
       doConnect = true;
       doScan = false;
@@ -366,8 +388,11 @@ bool connectToBridge() {
   Serial.printf("BLE: Connecting to %s\n", targetDevice->getAddress().toString().c_str());
 #endif
 
-  bleClient = BLEDevice::createClient();
-  bleClient->setClientCallbacks(new ClientCallbacks());
+  // Reuse one client across reconnects (creating a new one each time leaks).
+  if (bleClient == nullptr) {
+    bleClient = BLEDevice::createClient();
+    bleClient->setClientCallbacks(new ClientCallbacks());
+  }
 
   if (!bleClient->connect(targetDevice)) {
 #if LOGGING
@@ -403,20 +428,86 @@ bool connectToBridge() {
   // Command (write)
   commandRemoteChar = svc->getCharacteristic(commandUUID);
 
+  if (telemetryRemoteChar == nullptr || commandRemoteChar == nullptr) {
+#if LOGGING
+    Serial.println("BLE: Required characteristic missing");
+#endif
+    bleClient->disconnect();
+    return false;
+  }
+
+  lastTelemetryMs = lastStatusMs = lastResubscribeMs = millis();
   bleConnected = true;
   return true;
 }
+
+// Write the CCCD directly to (re-)enable notifications without re-registering.
+static void enableNotify(BLERemoteCharacteristic *ch) {
+  if (ch == nullptr) return;
+  BLERemoteDescriptor *cccd = ch->getDescriptor(BLEUUID((uint16_t)0x2902));
+  if (cccd == nullptr) return;
+  uint8_t on[2] = { 0x01, 0x00 };
+  cccd->writeValue(on, 2, true);
+}
+
+static void dropBleLink() {
+  if (bleClient != nullptr && bleClient->isConnected()) {
+    bleClient->disconnect();
+  }
+  // Set state here too in case onDisconnect never fires for a dead link.
+  bleConnected = false;
+  telemetryRemoteChar = nullptr;
+  commandRemoteChar = nullptr;
+  statusRemoteChar = nullptr;
+  doScan = true;
+}
+
+// Recover when the base stops notifying but the ESP32 still thinks it is connected
+// (e.g. after the top node drops and reconnects on the base).
+void checkBleHealth() {
+  if (!bleConnected) return;
+  uint32_t now = millis();
+
+  if (bleClient == nullptr || !bleClient->isConnected()) {
+    dropBleLink();
+    return;
+  }
+
+  uint32_t lastAny = (lastStatusMs > lastTelemetryMs) ? lastStatusMs : lastTelemetryMs;
+  if (now - lastAny > LINK_DEAD_MS) {
+#if LOGGING
+    Serial.println("BLE: No notifications, reconnecting");
+#endif
+    dropBleLink();
+    return;
+  }
+
+  // Telemetry also stops on purpose (STOP, top disconnected), so this only
+  // re-enables notifications; that is harmless if the base is just paused.
+  if (now - lastTelemetryMs > TELEMETRY_STALE_MS && now - lastResubscribeMs > TELEMETRY_STALE_MS) {
+    lastResubscribeMs = now;
+#if LOGGING
+    Serial.println("BLE: Telemetry stale, re-enabling notifications");
+#endif
+    enableNotify(telemetryRemoteChar);
+    enableNotify(statusRemoteChar);
+  }
+}
+
+static ScanCallbacks scanCallbacks;
 
 void startBleScan() {
 #if LOGGING
   Serial.println("BLE: Scanning...");
 #endif
   BLEScan *scan = BLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(new ScanCallbacks());
+  scan->setAdvertisedDeviceCallbacks(&scanCallbacks);
   scan->setInterval(1349);
   scan->setWindow(449);
   scan->setActiveScan(true);
-  scan->start(5, false);
+  scan->clearResults();
+  // Non-blocking scan so GPS/power/commands keep running while searching.
+  scan->start(BLE_SCAN_SECONDS, nullptr, false);
 }
 
 // =======================
@@ -572,6 +663,7 @@ void loop() {
     lastScanAttempt = millis();
     startBleScan();
   }
+  checkBleHealth();
   readAndSendPower();
   readandSendGPS();
   forwardPendingCommand();

@@ -87,7 +87,8 @@ const char TOP_GRAVITY_UUID[] = "19B10011-E8F2-537E-4F6C-D104768A1214";
 // -------- Tuning --------
 const uint32_t UPDATE_INTERVAL_MS = 50;       // 20 Hz output
 const uint32_t STATUS_INTERVAL_MS = 500;      // 2 Hz status updates
-const uint32_t TOP_SCAN_TIMEOUT_MS = 4000;    // scan window for top node
+const uint32_t TOP_SCAN_TIMEOUT_MS = 2000;    // scan window for top node (blocks loop, keep short)
+const uint32_t ADVERTISE_CHECK_MS = 2000;     // re-advertise if the ESP32 is not connected
 const uint32_t RECONNECT_INTERVAL_MS = 3000;  // retry interval if top disconnected
 const float FILTER_ALPHA = 0.93f;
 const float MIN_ACCEL_NORM = 0.70f;
@@ -122,6 +123,7 @@ bool zeroReady = false;
 uint32_t lastOutput = 0;
 uint32_t lastStatus = 0;
 uint32_t lastReconnectAttempt = 0;
+uint32_t lastAdvertiseCheck = 0;
 
 // ===================== Utility Functions =====================
 
@@ -345,7 +347,13 @@ void readTopPacketIfAvailable() {
 
 // ===================== Command Handler =====================
 
-void handleCommand(String cmd) {
+void handleCommand(String raw) {
+  // Keep printable characters only: a trailing NUL or CR would make "START" != "START\0".
+  String cmd;
+  for (unsigned int i = 0; i < raw.length(); i++) {
+    char c = raw[i];
+    if (c >= ' ' && c <= '~') cmd += c;
+  }
   cmd.trim();
   Serial.print("CMD received: [");
   Serial.print(cmd);
@@ -455,6 +463,18 @@ void loop() {
   if (!topConnected && millis() - lastReconnectAttempt > RECONNECT_INTERVAL_MS) {
     lastReconnectAttempt = millis();
     connectToTopNode();
+    // Re-check advertising right away: central-role scan/connect can leave it off.
+    lastAdvertiseCheck = 0;
+  }
+
+  // Make sure the ESP32 can always find us again. Scanning/connecting to the top
+  // node as a central can stop peripheral advertising, after which the ESP32
+  // never reconnects until something is reset.
+  if (millis() - lastAdvertiseCheck >= ADVERTISE_CHECK_MS) {
+    lastAdvertiseCheck = millis();
+    if (!BLE.central()) {
+      BLE.advertise();
+    }
   }
 
   // Read base IMU
